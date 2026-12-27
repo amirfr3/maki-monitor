@@ -12,6 +12,7 @@ publish = false
 # Pin that merge commit: the first mainline revision the tests can run against.
 maki-agent = { git = "https://github.com/tontinton/maki", rev = "2b6aaeeb" }
 maki-lua = { git = "https://github.com/tontinton/maki", rev = "2b6aaeeb" }
+maki-providers = { git = "https://github.com/tontinton/maki", rev = "2b6aaeeb" }
 maki-storage = { git = "https://github.com/tontinton/maki", rev = "2b6aaeeb" }
 serde_json = "1"
 smol = "2"

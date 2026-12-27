@@ -66,6 +66,34 @@ A symlink to a working copy is fine. That is how this repository is developed.
 See the packages page in the maki docs for the full story on `start` and `opt`
 packages, approvals, and headless installs.
 
+## Watch engine
+
+The same plugin also carries the stateful wake engine that used to live in two
+`~/.config/maki/lua/` gates. It reads watch records and wakes the owning
+session only when something new deserves a turn:
+
+- **state sources**: `~/.local/state/maki/matrix/*.json` (as long as
+  `~/.config/maki/lua/matrix_gate.lua` does not exist) and
+  `~/.local/state/maki/supervisor/*.json` (as long as `supervisor_gate.lua`
+  does not exist), plus `~/.local/state/maki/watch/*.json` for any writer.
+- one timer, per-session pending deadlines, a 30 s rescan for records written
+  while the session is idle, signature escalation, interval throttle,
+  `quiet_until` / `retry_not_before` blocks, release, and a deferred load arm
+  that survives `/reload` without calling `maki.session.current()` at load.
+
+Commands: `/monitor-status` (all active watches: key, kind, state, signature,
+next deadline) and `/monitor-release [key]` (release one watch, or every watch
+when no key is given; `/matrix-release` persists the release in the matrix
+state file).
+
+The tools and commands moved from the gates stay available:
+`matrix_session` and `/matrix-release`; `supervisor_session`,
+`supervisor_judge`, `/supervisor`, `/supervisor-stop`, `/supervisor-status`,
+`/supervisor-ignore`, and supervisor session renewal on `TurnEnd`.
+
+Environment overrides `MAKI_MONITOR_STATE_ROOT` and `MAKI_MONITOR_CONFIG_ROOT`
+move the state and config roots for tests.
+
 ## Tools
 
 | Tool | Does |

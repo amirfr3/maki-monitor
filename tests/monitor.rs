@@ -45,6 +45,107 @@ maki.session.notify = function()
 end
 "#;
 
+/// Every test gets its own temp state and config roots, so the engine never
+/// reads the live home directories. A test that wants specific roots sets the
+/// env first through `test_roots`.
+fn isolate_env() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("MAKI_MONITOR_STATE_ROOT").is_some() {
+            return;
+        }
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().to_path_buf();
+        std::mem::forget(base);
+        let state = root.join("state");
+        let config = root.join("config");
+        fs::create_dir_all(state.join("watch")).unwrap();
+        fs::create_dir_all(config.join("lua")).unwrap();
+        unsafe {
+            std::env::set_var("MAKI_MONITOR_STATE_ROOT", &state);
+            std::env::set_var("MAKI_MONITOR_CONFIG_ROOT", &config);
+        }
+    });
+}
+
+struct Roots {
+    state: std::path::PathBuf,
+    config: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn test_roots() -> Roots {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    fs::create_dir_all(state.join("watch")).unwrap();
+    fs::create_dir_all(state.join("matrix")).unwrap();
+    fs::create_dir_all(state.join("supervisor")).unwrap();
+    fs::create_dir_all(config.join("lua")).unwrap();
+    unsafe {
+        std::env::set_var("MAKI_MONITOR_STATE_ROOT", &state);
+        std::env::set_var("MAKI_MONITOR_CONFIG_ROOT", &config);
+    }
+    Roots {
+        state,
+        config,
+        _tmp: tmp,
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn write_json(path: &Path, value: serde_json::Value) {
+    fs::write(path, serde_json::to_string(&value).unwrap()).unwrap();
+}
+
+fn fire_focus(host: &PluginHost, sid: &str) {
+    host.event_handle().fire(
+        Some(&sid),
+        HostEvent::SessionFocusChanged {
+            previous_session_id: None,
+        },
+    );
+}
+
+fn fire_turn_end(host: &PluginHost, sid: &str, context_size: u32) {
+    let usage = maki_providers::TokenUsage::default();
+    host.event_handle().fire(
+        Some(&sid),
+        HostEvent::TurnEnd {
+            reason: "end_turn",
+            usage: &usage,
+            cost: None,
+            list_cost: None,
+            context_size,
+            context_window: 200000,
+            num_turns: 1,
+        },
+    );
+}
+
+fn claimed_texts(mailbox: &maki_agent::SessionMailbox) -> Vec<String> {
+    mailbox
+        .claim_wake()
+        .iter()
+        .filter_map(|m| m.first_text_content().map(|t| t.to_string()))
+        .collect()
+}
+
+fn poll_wake_text(mailbox: &maki_agent::SessionMailbox, needle: &str) -> String {
+    poll_until("the expected wake never reached the session mailbox", || {
+        claimed_texts(mailbox)
+            .into_iter()
+            .find(|t| t.contains(needle))
+    })
+}
+
 fn monitor_host() -> (Arc<ToolRegistry>, PluginHost) {
     monitor_host_from(Path::new(env!("CARGO_MANIFEST_DIR")))
 }
@@ -73,6 +174,7 @@ fn manifest_permissions(root: &Path) -> PluginPermissions {
 }
 
 fn monitor_host_from(root: &Path) -> (Arc<ToolRegistry>, PluginHost) {
+    isolate_env();
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_package(
@@ -91,8 +193,14 @@ fn package_with(chunk: &str) -> tempfile::TempDir {
     let package = tempfile::TempDir::new().unwrap();
     fs::create_dir_all(package.path().join("plugin")).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for file in ["plugin.toml", "plugin/monitor.lua"] {
-        fs::copy(source.join(file), package.path().join(file)).unwrap();
+    fs::copy(source.join("plugin.toml"), package.path().join("plugin.toml")).unwrap();
+    for entry in fs::read_dir(source.join("plugin")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "zz_after_monitor.lua" {
+            continue;
+        }
+        fs::copy(entry.path(), package.path().join("plugin").join(&name)).unwrap();
     }
     fs::write(package.path().join("plugin/zz_after_monitor.lua"), chunk).unwrap();
     package
@@ -850,6 +958,488 @@ fn exit_while_unloaded_is_finalized_on_reload() {
         },
     );
 
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+
+const PROBE_ENGINE: &str = r#"
+maki.api.register_tool({
+  name = "probe_engine",
+  kind = "execute",
+  description = "Test probe over the watch engine.",
+  schema = {
+    type = "object",
+    properties = {
+      op = { type = "string" },
+      session = { type = "string" },
+      key = { type = "string" },
+      summary = { type = "string" },
+      wake = { type = "boolean" },
+      notify = { type = "boolean" },
+    },
+  },
+  handler = function(input)
+    if input.op == "emit" then
+      engine.emit(input.session, {
+        key = input.key or "probe",
+        summary = input.summary or "probe notice",
+        wake = input.wake ~= false,
+        notify = input.notify ~= false,
+      })
+      return { llm_output = "ok" }
+    elseif input.op == "release" then
+      return { llm_output = tostring(engine.release(input.key)) }
+    elseif input.op == "status" then
+      local encoded = maki.json.encode(engine.status())
+      return { llm_output = encoded or "nil" }
+    elseif input.op == "rearm" then
+      local ok, err = pcall(engine.request_rearm, true)
+      return { llm_output = tostring(ok) .. "|" .. tostring(err)
+        .. "|" .. tostring(engine.last_error()) }
+    elseif input.op == "records" then
+      local recs, torn = adapters.records(adapters.now(), false)
+      local out = { "n=" .. #recs, "torn=" .. tostring(torn) }
+      for _, r in ipairs(recs) do
+        out[#out + 1] = r.key .. "/" .. tostring(r.owner_session)
+          .. "/" .. tostring(r.source)
+      end
+      return { llm_output = table.concat(out, ";") }
+    elseif input.op == "check" then
+      local ok, err = pcall(engine.request, input.session, true)
+      return { llm_output = tostring(ok) .. "|" .. tostring(err)
+        .. "|" .. engine.debug_last() .. "|err=" .. tostring(engine.last_error()) }
+    end
+    return { llm_output = "unknown op" }
+  end,
+})
+"#;
+
+#[test]
+fn engine_registers_status_and_release_commands() {
+    let (_reg, host) = monitor_host();
+    let names: Vec<String> = host
+        .command_reader()
+        .load()
+        .commands
+        .iter()
+        .map(|c| c.name.to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "/monitor-status"),
+        "commands: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "/monitor-release"),
+        "commands: {names:?}"
+    );
+}
+
+#[test]
+fn a_future_next_at_watch_waits_for_its_deadline() {
+    let roots = test_roots();
+    let (_reg, host) = monitor_host();
+    let session = maki_storage::id::MakiId::generate();
+    let mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/soon.json"),
+        json!({
+            "key": "soon",
+            "owner_session": sid,
+            "next_at": now + 2,
+            "summary": "soon deadline",
+            "wake": true,
+        }),
+    );
+
+    fire_focus(&host, &sid);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        mailbox.claim_wake().is_empty(),
+        "a future next_at must not wake before its deadline"
+    );
+
+    let text = poll_wake_text(&mailbox, "soon deadline");
+    assert!(text.contains("soon deadline"), "got: {text}");
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+#[test]
+fn another_sessions_turn_does_not_wake_or_shift_the_owner() {
+    let roots = test_roots();
+    let (_reg, host) = monitor_host();
+    let session_a = maki_storage::id::MakiId::generate();
+    let session_b = maki_storage::id::MakiId::generate();
+    let sid_a = session_a.to_string();
+    let sid_b = session_b.to_string();
+    let mb_a = maki_agent::SessionMailbox::register(session_a);
+    let mb_b = maki_agent::SessionMailbox::register(session_b);
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/a.json"),
+        json!({
+            "key": "a-watch",
+            "owner_session": sid_a,
+            "next_at": now + 2,
+            "summary": "for session a",
+        }),
+    );
+
+    fire_focus(&host, &sid_a);
+    fire_turn_end(&host, &sid_b, 1000);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        mb_b.claim_wake().is_empty(),
+        "B must not be woken for A's watch"
+    );
+    assert!(
+        mb_a.claim_wake().is_empty(),
+        "B's turn end must not wake A early"
+    );
+
+    let text = poll_wake_text(&mb_a, "for session a");
+    assert!(text.contains("for session a"), "got: {text}");
+    host.event_handle()
+        .end_session(session_a, maki_lua::SessionEndReason::Shutdown);
+    host.event_handle()
+        .end_session(session_b, maki_lua::SessionEndReason::Shutdown);
+}
+
+#[test]
+fn a_blocked_watch_wakes_when_its_quiet_until_lapses() {
+    let roots = test_roots();
+    let (_reg, host) = monitor_host();
+    let session = maki_storage::id::MakiId::generate();
+    let mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/quiet.json"),
+        json!({
+            "key": "quiet-watch",
+            "owner_session": sid,
+            "quiet_until": now + 2,
+            "summary": "quiet watch lapsed",
+        }),
+    );
+
+    fire_focus(&host, &sid);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        mailbox.claim_wake().is_empty(),
+        "a blocked watch must stay quiet before its deadline"
+    );
+
+    let text = poll_wake_text(&mailbox, "quiet watch lapsed");
+    assert!(text.contains("quiet watch lapsed"), "got: {text}");
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+
+
+#[test]
+fn releasing_a_watch_through_the_engine_stops_its_wake() {
+    let roots = test_roots();
+    let package = package_with(PROBE_ENGINE);
+    let (reg, host) = monitor_host_from(package.path());
+    let session = maki_storage::id::MakiId::generate();
+    let mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+    let now = now_unix();
+    let path = roots.state.join("watch/rel.json");
+    write_json(
+        &path,
+        json!({
+            "key": "rel-watch",
+            "owner_session": sid,
+            "updated": now,
+            "summary": "release me",
+        }),
+    );
+
+    let out = exec_tool(&reg, "probe_engine", json!({ "op": "release", "key": "rel-watch" }))
+        .unwrap();
+    assert!(out.contains("true"), "got: {out}");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\"released\":true"), "got: {raw}");
+
+    fire_focus(&host, &sid);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        mailbox.claim_wake().is_empty(),
+        "a released watch must not wake"
+    );
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+#[test]
+fn engine_status_lists_watch_rows() {
+    let roots = test_roots();
+    let package = package_with(PROBE_ENGINE);
+    let (reg, _host) = monitor_host_from(package.path());
+    let session = maki_storage::id::MakiId::generate();
+    let sid = session.to_string();
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/s.json"),
+        json!({
+            "key": "s-watch",
+            "owner_session": sid,
+            "next_at": now + 120,
+            "signature": "sig-x",
+            "summary": "s",
+        }),
+    );
+
+    let out = exec_tool(&reg, "probe_engine", json!({ "op": "status" })).unwrap();
+    assert!(out.contains("\"key\":\"s-watch\""), "got: {out}");
+    assert!(out.contains("\"kind\":\"state\""), "got: {out}");
+    assert!(out.contains("\"active\":true"), "got: {out}");
+    assert!(out.contains("\"signature\":\"sig-x\""), "got: {out}");
+    assert!(out.contains("\"next_in\":"), "got: {out}");
+}
+
+#[test]
+fn emit_honors_notify_and_wake_flags() {
+    let _roots = test_roots();
+    let package = package_with(PROBE_ENGINE);
+    let (reg, host) = monitor_host_from(package.path());
+    let session = maki_storage::id::MakiId::generate();
+    let mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+
+    exec_tool(
+        &reg,
+        "probe_engine",
+        json!({ "op": "emit", "session": sid, "summary": "wake notice" }),
+    )
+    .unwrap();
+    poll_wake_text(&mailbox, "wake notice");
+
+    exec_tool(
+        &reg,
+        "probe_engine",
+        json!({ "op": "emit", "session": sid, "summary": "quiet notice", "wake": false }),
+    )
+    .unwrap();
+    poll_until("the quiet notice never reached the mailbox", || {
+        mailbox
+            .drain()
+            .iter()
+            .any(|m| m.first_text_content().is_some_and(|t| t.contains("quiet notice")))
+            .then_some(String::new())
+    });
+    assert!(
+        mailbox.claim_wake().is_empty(),
+        "wake=false must not start a turn"
+    );
+
+    exec_tool(
+        &reg,
+        "probe_engine",
+        json!({ "op": "emit", "session": sid, "summary": "suppressed notice", "notify": false }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        mailbox.drain().is_empty(),
+        "notify=false must deliver nothing"
+    );
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+
+
+
+
+
+
+
+
+#[test]
+fn engine_registers_generic_commands_only() {
+    let (reg, host) = monitor_host();
+    let names: Vec<String> = host
+        .command_reader()
+        .load()
+        .commands
+        .iter()
+        .map(|c| c.name.to_string())
+        .collect();
+    assert!(names.iter().any(|n| n == "/monitor-status"), "{names:?}");
+    assert!(names.iter().any(|n| n == "/monitor-release"), "{names:?}");
+    for absent in ["/matrix-release", "/supervisor", "/supervisor-stop"] {
+        assert!(
+            !names.iter().any(|n| n == absent),
+            "{absent} must live in a domain plugin: {names:?}"
+        );
+    }
+    for absent in ["matrix_session", "supervisor_session", "supervisor_judge"] {
+        assert!(!reg.has(absent), "{absent} must live in a domain plugin");
+    }
+}
+
+#[test]
+fn a_source_slot_record_renders_and_wakes_the_owner() {
+    let _roots = test_roots();
+    let session = maki_storage::id::MakiId::generate();
+    let sid = session.to_string();
+    let chunk = format!(
+        r#"
+local sid = "{sid}"
+maki.api.set_slot("monitor.watch_sources", function(prev, now, on_load)
+  local out = prev(now, on_load)
+  out[#out + 1] = {{
+    key = "slot:1",
+    source = "demo",
+    kind = "state",
+    owner_session = sid,
+    interval = 300,
+    active = true,
+    done = false,
+    released = false,
+    quiet_until = 0,
+    retry_not_before = 0,
+    signature = "sig-1",
+    notable = true,
+    summary = "plain summary",
+    wake = true,
+    timer_cadence = true,
+    next_at = 0,
+    render_due = function(records, at)
+      return "slot render:" .. #records .. ":" .. records[1].key
+    end,
+  }}
+  return out
+end)
+"#
+    );
+    let package = package_with(&chunk);
+    let (_reg, host) = monitor_host_from(package.path());
+    let mailbox = maki_agent::SessionMailbox::register(session);
+
+    fire_focus(&host, &sid);
+    let text = poll_wake_text(&mailbox, "slot render:");
+    assert!(text.contains("slot render:1:slot:1"), "got: {text}");
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+#[test]
+fn turn_end_slot_suppresses_one_session_only() {
+    let roots = test_roots();
+    let session_a = maki_storage::id::MakiId::generate();
+    let session_b = maki_storage::id::MakiId::generate();
+    let sid_a = session_a.to_string();
+    let sid_b = session_b.to_string();
+    let chunk = format!(
+        r#"
+local suppressed = "{sid_a}"
+maki.api.set_slot("monitor.turn_end", function(prev, data)
+  if data.session_id == suppressed then
+    return true
+  end
+  return prev(data)
+end)
+"#
+    );
+    let package = package_with(&chunk);
+    let (_reg, host) = monitor_host_from(package.path());
+    let mb_a = maki_agent::SessionMailbox::register(session_a);
+    let mb_b = maki_agent::SessionMailbox::register(session_b);
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/a.json"),
+        json!({ "key": "a-watch", "owner_session": sid_a, "updated": now, "summary": "suppressed watch" }),
+    );
+    write_json(
+        &roots.state.join("watch/b.json"),
+        json!({ "key": "b-watch", "owner_session": sid_b, "updated": now, "summary": "other watch" }),
+    );
+
+    fire_turn_end(&host, &sid_a, 1000);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        mb_a.claim_wake().is_empty(),
+        "the turn_end slot must suppress session A"
+    );
+    fire_turn_end(&host, &sid_b, 1000);
+    let text = poll_wake_text(&mb_b, "other watch");
+    assert!(text.contains("other watch"), "got: {text}");
+    host.event_handle()
+        .end_session(session_a, maki_lua::SessionEndReason::Shutdown);
+    host.event_handle()
+        .end_session(session_b, maki_lua::SessionEndReason::Shutdown);
+}
+
+#[test]
+fn monitor_release_calls_the_source_release_callback() {
+    let _roots = test_roots();
+    let session = maki_storage::id::MakiId::generate();
+    let sid = session.to_string();
+    let chunk = format!(
+        r#"
+local sid = "{sid}"
+local released = {{}}
+maki.api.set_slot("monitor.watch_sources", function(prev, now, on_load)
+  local out = prev(now, on_load)
+  out[#out + 1] = {{
+    key = "slot:rel",
+    source = "demo",
+    kind = "state",
+    owner_session = sid,
+    interval = 300,
+    active = true,
+    done = false,
+    released = false,
+    quiet_until = 0,
+    retry_not_before = 0,
+    signature = "sig-rel",
+    notable = true,
+    summary = "releasable",
+    wake = true,
+    timer_cadence = true,
+    next_at = 0,
+    release = function(key)
+      released[key] = true
+      return true
+    end,
+  }}
+  return out
+end)
+maki.api.register_tool({{
+  name = "probe_slot",
+  kind = "execute",
+  description = "Probe the slot release callback.",
+  schema = {{ type = "object", properties = {{
+    op = {{ type = "string" }},
+    key = {{ type = "string" }},
+  }} }},
+  handler = function(input)
+    if input.op == "release" then
+      return {{ llm_output = tostring(engine.release(input.key)) }}
+    end
+    return {{ llm_output = tostring(released["slot:rel"]) }}
+  end,
+}})
+"#
+    );
+    let package = package_with(&chunk);
+    let (reg, host) = monitor_host_from(package.path());
+
+    let out = exec_tool(&reg, "probe_slot", json!({ "op": "release", "key": "slot:rel" })).unwrap();
+    assert!(out.contains("true"), "got: {out}");
+    let flag = exec_tool(&reg, "probe_slot", json!({ "op": "released" })).unwrap();
+    assert!(flag.contains("true"), "got: {flag}");
+
+    let unknown = exec_tool(&reg, "probe_slot", json!({ "op": "release", "key": "nope" })).unwrap();
+    assert!(unknown.contains("false"), "got: {unknown}");
     host.event_handle()
         .end_session(session, maki_lua::SessionEndReason::Shutdown);
 }
