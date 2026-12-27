@@ -312,13 +312,13 @@ local function schedule(now)
   if not at or rescan_at < at then
     at = rescan_at
   end
-  local delay = math.max(1, at - now)
+  local delay_ms = math.max(1, math.ceil((at - now) * 1000))
   timer = maki.defer_fn(function()
     timer = nil
     maki.async.spawn(function()
       engine.on_timer()
     end)
-  end, delay * 1000)
+  end, delay_ms)
 end
 
 local function drain()

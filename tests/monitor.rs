@@ -71,7 +71,6 @@ fn isolate_env() {
 
 struct Roots {
     state: std::path::PathBuf,
-    config: std::path::PathBuf,
     _tmp: tempfile::TempDir,
 }
 
@@ -80,8 +79,6 @@ fn test_roots() -> Roots {
     let state = tmp.path().join("state");
     let config = tmp.path().join("config");
     fs::create_dir_all(state.join("watch")).unwrap();
-    fs::create_dir_all(state.join("matrix")).unwrap();
-    fs::create_dir_all(state.join("supervisor")).unwrap();
     fs::create_dir_all(config.join("lua")).unwrap();
     unsafe {
         std::env::set_var("MAKI_MONITOR_STATE_ROOT", &state);
@@ -89,7 +86,6 @@ fn test_roots() -> Roots {
     }
     Roots {
         state,
-        config,
         _tmp: tmp,
     }
 }
@@ -1440,6 +1436,36 @@ maki.api.register_tool({{
 
     let unknown = exec_tool(&reg, "probe_slot", json!({ "op": "release", "key": "nope" })).unwrap();
     assert!(unknown.contains("false"), "got: {unknown}");
+    host.event_handle()
+        .end_session(session, maki_lua::SessionEndReason::Shutdown);
+}
+
+
+/// A fractional `updated` (the matrix and supervisor scripts write float
+/// timestamps) must not hand a fractional millisecond count to `defer_fn`,
+/// which rejects it and leaves the timer unarmed.
+#[test]
+fn a_fractional_updated_still_arms_the_timer() {
+    let roots = test_roots();
+    let (_reg, host) = monitor_host();
+    let session = maki_storage::id::MakiId::generate();
+    let mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+    let now = now_unix();
+    write_json(
+        &roots.state.join("watch/stale.json"),
+        json!({
+            "key": "stale-soon",
+            "owner_session": sid,
+            "updated": (now as f64) - 898.4,
+            "interval": 300,
+            "summary": "stale soon watch",
+        }),
+    );
+
+    fire_focus(&host, &sid);
+    let text = poll_wake_text(&mailbox, "stale soon watch");
+    assert!(text.contains("stale soon watch"), "got: {text}");
     host.event_handle()
         .end_session(session, maki_lua::SessionEndReason::Shutdown);
 }
